@@ -1,15 +1,22 @@
 name: fetch-mcwiki-images
 
-# 手动触发：Actions 页面点 Run workflow
 on:
   workflow_dispatch:
     inputs:
       workers:
-        description: '并行下载数'
+        description: '并行 curl 进程数'
         required: false
-        default: '24'
+        default: '8'
+      parallel_max:
+        description: '每个 curl 进程内的并发流数（HTTP/2 复用）'
+        required: false
+        default: '25'
+      batch_size:
+        description: '每个 curl 配置处理的 URL 数'
+        required: false
+        default: '500'
       part_limit_gb:
-        description: '每个分片最大 GB'
+        description: '每个 tar 分片最大 GB'
         required: false
         default: '1.8'
 
@@ -19,68 +26,107 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-
-    # GitHub 单 job 上限 6 小时，这里留足余量
     timeout-minutes: 350
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 环境检查
+      - name: 释放磁盘空间
         run: |
-          echo "图片清单行数: $(wc -l < images-original.txt)"
-          echo "可用磁盘:"
+          echo "===== 释放前 ====="
+          df -h /
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/local/share/boost || true
+          sudo rm -rf /usr/local/lib/node_modules || true
+          sudo rm -rf /opt/microsoft || true
+          sudo rm -rf /usr/share/swift || true
+          sudo rm -rf /usr/local/graalvm || true
+          sudo rm -rf /usr/local/.ghcup || true
+          sudo rm -rf /usr/share/miniconda || true
+          sudo apt-get clean || true
+          echo "===== 释放后 ====="
           df -h /
 
-      - name: 下载图片（并行）
+      - name: 下载图片（连接复用 + 进度）
         env:
-          WORKERS: ${{ github.event.inputs.workers || '24' }}
+          WORKERS: ${{ github.event.inputs.workers || '8' }}
+          PARALLEL_MAX: ${{ github.event.inputs.parallel_max || '25' }}
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '500' }}
         run: |
           set -uo pipefail
           mkdir -p images
 
-          # 生成 "本地路径<TAB>URL" 对照表
+          echo "===== 准备 URL 表 ====="
           awk '{
             p = $0
             gsub(/\r/, "", p)
             if (p == "") next
-            sub(/^\//, "", p)          # /images/a/ab/x.png -> images/a/ab/x.png
+            sub(/^\//, "", p)
             print p "\t" "https://zh.minecraft.wiki/" p
           }' images-original.txt > /tmp/urls.tsv
+          TOTAL=$(wc -l < /tmp/urls.tsv)
+          echo "待下载总数: $TOTAL"
 
-          echo "待下载: $(wc -l < /tmp/urls.tsv)"
+          split -l "$BATCH_SIZE" -d -a 4 /tmp/urls.tsv /tmp/chunk_
+          CHUNKS=$(ls /tmp/chunk_0* | wc -l)
+          echo "分块数: $CHUNKS  (每块 $BATCH_SIZE 个 URL)"
 
-          # 并行下载，失败的记录不中断
-          cat /tmp/urls.tsv | xargs -P "$WORKERS" -d '\n' -I{} bash -c '
-            line="$1"
-            out="${line%%$'"'"'\t'"'"'*}"
-            url="${line#*$'"'"'\t'"'"'}"
-            mkdir -p "$(dirname "$out")"
-            if [ -s "$out" ]; then exit 0; fi
-            curl -sL --max-time 90 --retry 3 --retry-delay 2 -o "$out" "$url" || true
-          ' _ {}
+          echo "===== 生成 curl 配置 ====="
+          for f in /tmp/chunk_0*; do
+            awk -F'\t' '{printf "url = \"%s\"\noutput = \"%s\"\n", $2, $1}' "$f" > "$f.cfg"
+            rm -f "$f"
+          done
+          echo "配置就绪"
 
-          echo "---- 结果 ----"
-          echo "文件数: $(find images -type f | wc -l)"
+          echo "===== 安装 GNU parallel ====="
+          sudo apt-get install -y parallel >/dev/null 2>&1
+          parallel --version | head -1
+
+          echo "===== 开始下载 ====="
+          echo "并行: ${WORKERS} 进程 × ${PARALLEL_MAX} 流 = $((WORKERS * PARALLEL_MAX)) 并发"
+          echo "连接复用: 每个 curl 进程内 HTTP/2 多路复用，握手次数 = 进程数而非文件数"
+          echo ""
+
+          ls /tmp/chunk_0*.cfg | parallel -j "$WORKERS" --eta --no-notice \
+            "curl -s --parallel --parallel-max $PARALLEL_MAX --create-dirs --max-time 180 --retry 1 -K {}"
+
+          echo ""
+          echo "===== 下载完成 ====="
+          echo "文件数: $(find images -type f | wc -l) / $TOTAL"
           echo "体积: $(du -sh images | cut -f1)"
+          df -h /
 
       - name: 清理无效文件
         run: |
-          # 删掉 0 字节和明显是 HTML 错误页的
+          BEFORE=$(find images -type f | wc -l)
+          echo "清洗前: $BEFORE 个"
           find images -type f -size -100c -delete
-          find images -type f -name '*.png' -exec sh -c '
-            head -c 4 "$1" | od -An -tx1 | grep -q "89 50 4e 47" || rm -f "$1"
-          ' _ {} \; 2>/dev/null || true
-          echo "清洗后文件数: $(find images -type f | wc -l)"
-          echo "清洗后体积: $(du -sh images | cut -f1)"
+          echo "删除过小文件后: $(find images -type f | wc -l)"
+
+          PNG_BAD=0
+          find images -type f -name '*.png' -print0 | while IFS= read -r -d '' f; do
+            if ! head -c 4 "$f" | od -An -tx1 | grep -q "89 50 4e 47"; then rm -f "$f"; fi
+          done
+
+          find images -type f \( -name '*.jpg' -o -name '*.jpeg' \) -print0 | while IFS= read -r -d '' f; do
+            if ! head -c 3 "$f" | od -An -tx1 | grep -q "ff d8 ff"; then rm -f "$f"; fi
+          done
+
+          AFTER=$(find images -type f | wc -l)
+          echo "清洗后: $AFTER 个"
+          echo "体积: $(du -sh images | cut -f1)"
+          df -h /
 
       - name: 按体积打包
         env:
           PART_LIMIT_GB: ${{ github.event.inputs.part_limit_gb || '1.8' }}
         run: |
           python3 - <<'PY'
-          import os, subprocess, sys
+          import os, subprocess
 
           limit_gb = float(os.environ.get('PART_LIMIT_GB', '1.8'))
           LIMIT = int(limit_gb * 1024**3)
@@ -110,10 +156,11 @@ jobs:
               out = f'img-part{i:02d}.tar'
               subprocess.run(['tar', '-cf', out, '-T', lst, '--no-recursion'], check=True)
               size = os.path.getsize(out) / 1024**3
-              print(f'  {out}: {len(g)} 个文件, {size:.2f} GB')
+              print(f'  [{i}/{len(groups)}] {out}: {len(g)} 个文件, {size:.2f} GB')
           PY
-          echo "---- 打包结果 ----"
+          echo "===== 打包结果 ====="
           ls -lh img-part*.tar
+          df -h /
 
       - name: 上传到 Release
         uses: softprops/action-gh-release@v2
@@ -122,10 +169,7 @@ jobs:
           name: MCWiki 图片资源 v1
           body: |
             从 zh.minecraft.wiki 抓取的原始图片（不含缩略图）。
-
-            - 文件数：见各分片
-            - 目录结构：images/哈希前缀/文件名
-            - 解包：`tar -xf img-part01.tar` 到 MediaWiki 根目录
+            目录结构：images/哈希前缀/文件名，解包到 MediaWiki 根目录即可。
           files: img-part*.tar
           fail_on_unmatched_files: true
         env:
