@@ -1,0 +1,132 @@
+name: fetch-mcwiki-images
+
+# 手动触发：Actions 页面点 Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: '并行下载数'
+        required: false
+        default: '24'
+      part_limit_gb:
+        description: '每个分片最大 GB'
+        required: false
+        default: '1.8'
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+
+    # GitHub 单 job 上限 6 小时，这里留足余量
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 环境检查
+        run: |
+          echo "图片清单行数: $(wc -l < images-original.txt)"
+          echo "可用磁盘:"
+          df -h /
+
+      - name: 下载图片（并行）
+        env:
+          WORKERS: ${{ github.event.inputs.workers || '24' }}
+        run: |
+          set -uo pipefail
+          mkdir -p images
+
+          # 生成 "本地路径<TAB>URL" 对照表
+          awk '{
+            p = $0
+            gsub(/\r/, "", p)
+            if (p == "") next
+            sub(/^\//, "", p)          # /images/a/ab/x.png -> images/a/ab/x.png
+            print p "\t" "https://zh.minecraft.wiki/" p
+          }' images-original.txt > /tmp/urls.tsv
+
+          echo "待下载: $(wc -l < /tmp/urls.tsv)"
+
+          # 并行下载，失败的记录不中断
+          cat /tmp/urls.tsv | xargs -P "$WORKERS" -d '\n' -I{} bash -c '
+            line="$1"
+            out="${line%%$'"'"'\t'"'"'*}"
+            url="${line#*$'"'"'\t'"'"'}"
+            mkdir -p "$(dirname "$out")"
+            if [ -s "$out" ]; then exit 0; fi
+            curl -sL --max-time 90 --retry 3 --retry-delay 2 -o "$out" "$url" || true
+          ' _ {}
+
+          echo "---- 结果 ----"
+          echo "文件数: $(find images -type f | wc -l)"
+          echo "体积: $(du -sh images | cut -f1)"
+
+      - name: 清理无效文件
+        run: |
+          # 删掉 0 字节和明显是 HTML 错误页的
+          find images -type f -size -100c -delete
+          find images -type f -name '*.png' -exec sh -c '
+            head -c 4 "$1" | od -An -tx1 | grep -q "89 50 4e 47" || rm -f "$1"
+          ' _ {} \; 2>/dev/null || true
+          echo "清洗后文件数: $(find images -type f | wc -l)"
+          echo "清洗后体积: $(du -sh images | cut -f1)"
+
+      - name: 按体积打包
+        env:
+          PART_LIMIT_GB: ${{ github.event.inputs.part_limit_gb || '1.8' }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          limit_gb = float(os.environ.get('PART_LIMIT_GB', '1.8'))
+          LIMIT = int(limit_gb * 1024**3)
+
+          files = []
+          for root, _, fs in os.walk('images'):
+              for f in fs:
+                  p = os.path.join(root, f).replace('\\', '/')
+                  files.append((p, os.path.getsize(p)))
+          files.sort()
+          total = sum(s for _, s in files)
+          print(f'文件 {len(files)} 个, 总 {total/1024**3:.2f} GB')
+
+          groups, cur, cur_size = [], [], 0
+          for p, s in files:
+              if cur and cur_size + s > LIMIT:
+                  groups.append(cur); cur, cur_size = [], 0
+              cur.append(p); cur_size += s
+          if cur:
+              groups.append(cur)
+
+          print(f'分 {len(groups)} 片')
+          for i, g in enumerate(groups, 1):
+              lst = f'/tmp/list{i}.txt'
+              with open(lst, 'w') as fh:
+                  fh.write('\n'.join(g))
+              out = f'img-part{i:02d}.tar'
+              subprocess.run(['tar', '-cf', out, '-T', lst, '--no-recursion'], check=True)
+              size = os.path.getsize(out) / 1024**3
+              print(f'  {out}: {len(g)} 个文件, {size:.2f} GB')
+          PY
+          echo "---- 打包结果 ----"
+          ls -lh img-part*.tar
+
+      - name: 上传到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: images-v1
+          name: MCWiki 图片资源 v1
+          body: |
+            从 zh.minecraft.wiki 抓取的原始图片（不含缩略图）。
+
+            - 文件数：见各分片
+            - 目录结构：images/哈希前缀/文件名
+            - 解包：`tar -xf img-part01.tar` 到 MediaWiki 根目录
+          files: img-part*.tar
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
