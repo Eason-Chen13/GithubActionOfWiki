@@ -162,15 +162,52 @@ jobs:
           ls -lh img-part*.tar
           df -h /
 
-      - name: 上传到 Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: images-v1
-          name: MCWiki 图片资源 v1
-          body: |
-            从 zh.minecraft.wiki 抓取的原始图片（不含缩略图）。
-            目录结构：images/哈希前缀/文件名，解包到 MediaWiki 根目录即可。
-          files: img-part*.tar
-          fail_on_unmatched_files: true
+      - name: 上传到 Release（串行）
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          REPO="${{ github.repository }}"
+          TAG="images-v1"
+
+          echo "===== 分片清单 ====="
+          ls -lh img-part*.tar
+
+          echo ""
+          echo "===== 创建/复用 Draft Release ====="
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，复用"
+          else
+            gh release create "$TAG" --repo "$REPO" \
+              --title "MCWiki 图片资源 v1" \
+              --notes "从 zh.minecraft.wiki 抓取的原始图片（不含缩略图）。目录结构：images/哈希前缀/文件名，解包到 MediaWiki 根目录即可。" \
+              --draft
+            echo "已创建 Draft Release $TAG"
+          fi
+
+          echo ""
+          echo "===== 串行上传 ====="
+          N=0
+          TOTAL=$(ls img-part*.tar | wc -l)
+          for f in img-part*.tar; do
+            N=$((N+1))
+            SIZE=$(du -h "$f" | cut -f1)
+            echo "[$N/$TOTAL] 上传 $f ($SIZE) ..."
+            START=$(date +%s)
+            if gh release upload "$TAG" "$f" --repo "$REPO" --clobber; then
+              END=$(date +%s)
+              echo "  ✅ 完成，用时 $((END-START)) 秒"
+            else
+              echo "  ❌ 失败: $f"
+              FAILED=$((FAILED+1))
+            fi
+          done
+
+          echo ""
+          echo "===== 正式发布 Release ====="
+          gh release edit "$TAG" --repo "$REPO" --draft=false
+          echo "已发布"
+
+          echo ""
+          echo "===== 最终资产 ====="
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | "  \(.name)  \(.size/1024/1024|floor) MB"'
