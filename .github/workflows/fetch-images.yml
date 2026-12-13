@@ -154,7 +154,7 @@ jobs:
               with open(lst, 'w') as fh:
                   fh.write('\n'.join(g))
               out = f'img-part{i:02d}.tar'
-              subprocess.run(['tar', '-cf', out, '-T', lst, '--no-recursion'], check=True)
+              subprocess.run(['tar', '-cf', out, '-T', lst], check=True)
               size = os.path.getsize(out) / 1024**3
               print(f'  [{i}/{len(groups)}] {out}: {len(g)} 个文件, {size:.2f} GB')
           PY
